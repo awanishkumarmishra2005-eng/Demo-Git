@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoteProof</title>
+<style>
+:root{--paper:#eef2f8;--sheet:#fff;--ink:#17264d;--mark:#ffe45c;--line:#b9c6e0;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--paper:#101830;--sheet:#1a2545;--ink:#e8eeff;--mark:#6b5c00;--line:#3b4a75;color-scheme:dark}}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.55 Georgia,serif}
+main{max-width:640px;margin:auto;padding:24px 18px}
+h1{margin:0;font-size:2rem}
+section{margin-top:24px}
+textarea,input,button{font:inherit;color:inherit;padding:10px;border:1.5px solid var(--line);border-radius:6px;background:var(--sheet);box-sizing:border-box;width:100%;margin-top:8px}
+button{background:var(--ink);color:var(--paper);cursor:pointer}
+button:disabled{opacity:.5}
+#answer{white-space:pre-wrap}
+blockquote{margin:14px 0;padding:10px 14px;background:var(--sheet);border-left:6px solid var(--mark)}
+.voice{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:16px}
+.voice select,.voice button{width:auto}.mic{width:auto;margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+<h1>NoteProof</h1>
+<p>Write your exam answer and see which points from your notes you missed.</p>
+<section class="voice" aria-label="Voice tools">
+<label for="lang">Voice language</label>
+<select id="lang"><option value="en-IN" data-name="English">English</option><option value="hi-IN" data-name="Hindi">Hindi</option><option value="te-IN" data-name="Telugu">Telugu</option><option value="hi-IN" data-name="Bhojpuri">Bhojpuri (Hindi voice)</option></select>
+<label><input type="checkbox" id="auto"> Read answers aloud</label>
+<button id="stop" type="button">Stop voice</button>
+</section>
+<section>
+<label for="file">Your PDF (up to 5 MB, with selectable text)</label>
+<input id="file" type="file" accept="application/pdf">
+<button id="upload">Read PDF</button>
+</section>
+<section>
+<label for="q">Your question</label>
+<input id="q" maxlength="500">
+<button id="ask">Ask</button>
+<label for="mine">Your answer to that question</label>
+<textarea id="mine" rows="6" maxlength="3000"></textarea>
+<button id="check">Check my answer</button>
+</section>
+<section>
+<label for="yt">Or summarize a YouTube video (public, short works best)</label>
+<input id="yt" type="url" placeholder="https://youtu.be/…">
+<button id="sum">Summarize video</button>
+</section>
+<section>
+<h2>Doubt chat</h2>
+<div id="log" aria-live="polite"></div>
+<label for="doubt">Ask any doubt</label>
+<input id="doubt" maxlength="1500">
+<button id="talk">Send</button>
+</section>
+<p id="status" role="status"></p>
+<p id="answer"></p>
+<button id="readit" type="button">🔊 Read answer aloud</button>
+<button id="simple" type="button">🧠 Explain it simply (aloud)</button>
+<div id="sources"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+async function send(button, url, options, done) {
+  button.disabled = true; $("status").textContent = "Working…";
+  try {
+    const response = await fetch(url, options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    $("status").textContent = ""; done(data);
+  } catch (e) { $("status").textContent = e.message || "Something went wrong. Try again."; }
+  button.disabled = false;
+}
+$("upload").onclick = () => {
+  const body = new FormData(); body.append("file", $("file").files[0] || "");
+  $("answer").textContent = ""; $("sources").replaceChildren();
+  send($("upload"), "/upload", {method: "POST", body},
+       d => $("status").textContent = `Ready. Read up to page ${d.pages}.`);
+};
+$("ask").onclick = () => send($("ask"), "/ask",
+  {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({question: $("q").value, language: langName()})},
+  d => {
+    $("answer").textContent = d.answer; lastAnswer = d.answer; autoSpeak(d.answer);
+    $("sources").replaceChildren(...d.sources.map(s => {
+      const quote = document.createElement("blockquote");
+      quote.textContent = `[${s.id}] Page ${s.page}: ${s.text}`; return quote;
+    }));
+  });
+$("check").onclick = () => send($("check"), "/check",
+  {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({question: $("q").value, answer: $("mine").value})},
+  d => {
+    $("answer").textContent = d.total ? `You covered ${d.covered} of ${d.total} points.` : "No points could be proven from your notes. Try rewording the question.";
+    $("sources").replaceChildren(...d.points.map(p => {
+      const quote = document.createElement("blockquote");
+      const label = {covered: "✅ Covered", missed: "❌ Missed", wrong: "⚠️ Wrong"}[p.status];
+      quote.textContent = `${label}: ${p.point} (page ${p.page}: “${p.quote}”)`; return quote;
+    }));
+  });
+$("sum").onclick = () => {
+  $("answer").textContent = ""; $("sources").replaceChildren();
+  send($("sum"), "/summarize",
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({url: $("yt").value})},
+    d => { video = d.summary; $("answer").textContent = d.summary; lastAnswer = d.summary; });
+};
+let video = "", messages = [], lastAnswer = "";
+const langName = () => $("lang").selectedOptions[0].dataset.name;
+function speak(text) {
+  if (!("speechSynthesis" in window)) { $("status").textContent = "This browser can't read aloud."; return; }
+  speechSynthesis.cancel();
+  const clean = text.replace(/\[\d+\]/g, "");
+  const u = new SpeechSynthesisUtterance(clean); u.lang = $("lang").value; u.rate = 0.95;
+  speechSynthesis.speak(u);
+}
+const autoSpeak = text => { if ($("auto").checked) speak(text); };
+$("stop").onclick = () => { if ("speechSynthesis" in window) speechSynthesis.cancel(); };
+$("readit").onclick = () => lastAnswer ? speak(lastAnswer) : ($("status").textContent = "Ask a question first.");
+$("simple").onclick = () => {
+  if (!lastAnswer) { $("status").textContent = "Ask a question first."; return; }
+  const text = "Explain this in simple words, in at most 5 short sentences: " + lastAnswer;
+  send($("simple"), "/chat",
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({messages: [{role: "user", text}], video, language: langName()})},
+    d => { bubble("Simple explanation", d.reply); speak(d.reply); });
+};
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+["q", "doubt"].forEach(id => {
+  if (!Recognition) return;
+  const mic = document.createElement("button"); mic.type = "button"; mic.className = "mic"; mic.textContent = "🎤 Speak";
+  $(id).after(mic);
+  mic.onclick = () => {
+    const rec = new Recognition(); rec.lang = $("lang").value; rec.interimResults = false;
+    mic.textContent = "Listening…";
+    rec.onresult = e => { $(id).value = e.results[0][0].transcript; };
+    rec.onerror = () => { $("status").textContent = "Couldn't hear you. Check microphone permission."; };
+    rec.onend = () => { mic.textContent = "🎤 Speak"; };
+    try { rec.start(); } catch (err) { mic.textContent = "🎤 Speak"; }
+  };
+});
+function bubble(who, text) {
+  const line = document.createElement("blockquote");
+  line.style.whiteSpace = "pre-wrap";
+  line.textContent = `${who}: ${text}`; $("log").append(line);
+}
+$("talk").onclick = () => {
+  const text = $("doubt").value.trim();
+  if (!text) return;
+  const next = [...messages, {role: "user", text}];
+  send($("talk"), "/chat",
+    {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({messages: next, video, language: langName()})},
+    d => { messages = [...next, {role: "tutor", text: d.reply}]; $("doubt").value = "";
+           bubble("You", text); bubble("Tutor", d.reply); autoSpeak(d.reply); });
+};
+$("doubt").onkeydown = e => { if (e.key === "Enter" && !$("talk").disabled) $("talk").click(); };
+$("q").onkeydown = e => { if (e.key === "Enter") $("ask").click(); };
+</script>
+</body>
+</html>
